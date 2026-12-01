@@ -8,10 +8,11 @@ Implements semantic skill matching with:
 """
 
 import logging
-from typing import Any, List, Dict, Tuple, Optional, Set
-from dataclasses import dataclass
+from typing import Any, Callable, List, Dict, Tuple, Optional, Set
+from dataclasses import dataclass, field
 from enum import Enum
 from sqlalchemy.orm import Session
+from app.config import settings
 from app.models import Candidate, JobDescription, SkillAlias
 
 logger = logging.getLogger(__name__)
@@ -50,6 +51,7 @@ class SkillMatch:
     proficiency_level: Optional[str] = None
     importance: str = "medium"  # low, medium, high, critical
     score: float = 0.0
+    similarity: Optional[float] = None  # set for semantic matches and review items
 
 
 @dataclass
@@ -62,6 +64,13 @@ class SkillMatchResult:
     missing_preferred: List[SkillMatch]
     skills_match_score: float  # 0-100
     gap_analysis: Dict[str, Any]
+    # Semantic tier (feature-flagged). Both stay empty while the flag is off.
+    semantic_matches: List[SkillMatch] = field(default_factory=list)
+    needs_review: List[SkillMatch] = field(default_factory=list)
+
+
+# Takes a normalized skill name; returns (nearest canonical skill, cosine similarity) or None.
+SemanticLookup = Callable[[str], Optional[Tuple[str, float]]]
 
 
 class SkillWeights:
@@ -165,10 +174,36 @@ class SkillMatcherService:
         weights: Optional[SkillWeights] = None,
         job_category: JobCategory = JobCategory.OTHER,
         experience_level: ExperienceLevel = ExperienceLevel.MID,
+        semantic_lookup: Optional[SemanticLookup] = None,
+        semantic_enabled: Optional[bool] = None,
+        semantic_accept: Optional[float] = None,
+        semantic_review: Optional[float] = None,
     ):
-        """Initialize skill matcher service"""
+        """Initialize skill matcher service.
+
+        The semantic tier runs only when the flag is on (SKILL_SEMANTIC_MATCHING_ENABLED
+        unless overridden) and a lookup is supplied. Otherwise matching is unchanged.
+        """
         self.db = db
         self._alias_map = self._load_alias_map(db)
+        self._semantic_lookup = semantic_lookup
+        enabled = (
+            settings.SKILL_SEMANTIC_MATCHING_ENABLED
+            if semantic_enabled is None
+            else semantic_enabled
+        )
+        self._semantic_active = bool(enabled) and semantic_lookup is not None
+        self._semantic_accept = (
+            settings.SKILL_SEMANTIC_ACCEPT
+            if semantic_accept is None
+            else semantic_accept
+        )
+        self._semantic_review = (
+            settings.SKILL_SEMANTIC_REVIEW
+            if semantic_review is None
+            else semantic_review
+        )
+        self._semantic_cache: Dict[str, Optional[Tuple[str, str, float]]] = {}
         self.weights = weights or SkillWeights()
         self.job_category = job_category
         self.experience_level = experience_level
@@ -271,6 +306,11 @@ class SkillMatcherService:
             related_matches = []
             missing_required = []
             missing_preferred = []
+            semantic_matches: List[SkillMatch] = []
+            needs_review: List[SkillMatch] = []
+            cand_accept, cand_review = self._candidate_semantic_links(
+                candidate_skills_normalized
+            )
 
             # Check required skills
             for req_skill in required_normalized:
@@ -286,6 +326,16 @@ class SkillMatcherService:
                             score=100.0,
                         )
                     )
+                elif self._record_semantic(
+                    req_skill,
+                    "high",
+                    candidate_skills_normalized,
+                    cand_accept,
+                    cand_review,
+                    semantic_matches,
+                    needs_review,
+                ):
+                    continue
                 else:
                     # Check for related skills
                     related_score = self._find_related_skill(
@@ -327,6 +377,16 @@ class SkillMatcherService:
                             score=100.0,
                         )
                     )
+                elif self._record_semantic(
+                    pref_skill,
+                    "medium",
+                    candidate_skills_normalized,
+                    cand_accept,
+                    cand_review,
+                    semantic_matches,
+                    needs_review,
+                ):
+                    continue
                 else:
                     related_score = self._find_related_skill(
                         pref_skill, candidate_skills_normalized
@@ -356,7 +416,11 @@ class SkillMatcherService:
 
             # Calculate overall skills match score
             skills_match_score = self._calculate_overall_score(
-                exact_matches, related_matches, missing_required, missing_preferred
+                exact_matches,
+                related_matches,
+                missing_required,
+                missing_preferred,
+                semantic_matches,
             )
 
             # Build gap analysis
@@ -371,6 +435,10 @@ class SkillMatcherService:
                 if (len(required_normalized) + len(preferred_normalized)) > 0
                 else "0%",
             }
+            if self._semantic_active:
+                # Only added while the flag is on, so flag-off output is unchanged.
+                gap_analysis["semantic_match_count"] = len(semantic_matches)
+                gap_analysis["needs_review_count"] = len(needs_review)
 
             return SkillMatchResult(
                 exact_matches=exact_matches,
@@ -379,6 +447,8 @@ class SkillMatcherService:
                 missing_preferred=missing_preferred,
                 skills_match_score=skills_match_score,
                 gap_analysis=gap_analysis,
+                semantic_matches=semantic_matches,
+                needs_review=needs_review,
             )
 
         except Exception as e:
@@ -423,6 +493,121 @@ class SkillMatcherService:
 
         return []
 
+    def _semantic(self, skill: str) -> Optional[Tuple[str, str, float]]:
+        """Semantic hit for a normalized skill, cached per service instance.
+
+        Returns None when the tier is inactive or the skill is already an alias or
+        canonical name (exact and alias matches always win).
+        """
+        if not self._semantic_active:
+            return None
+        if skill not in self._semantic_cache:
+            from app.services.skill_resolver import semantic_hit
+
+            try:
+                self._semantic_cache[skill] = semantic_hit(
+                    skill,
+                    self._alias_map,
+                    self._semantic_lookup,
+                    enabled=True,
+                    accept=self._semantic_accept,
+                    review=self._semantic_review,
+                )
+            except Exception as e:
+                logger.warning(f"Semantic lookup failed for '{skill}': {e}")
+                self._semantic_cache[skill] = None
+        return self._semantic_cache[skill]
+
+    def _candidate_semantic_links(
+        self, candidate_skills: Set[str]
+    ) -> Tuple[Dict[str, float], Dict[str, float]]:
+        """Canonical skill -> best similarity, for candidate skills resolved semantically.
+
+        Returns (accepted, review-band). Both empty while the tier is inactive.
+        """
+        accepted: Dict[str, float] = {}
+        review: Dict[str, float] = {}
+        if not self._semantic_active:
+            return accepted, review
+        for skill in candidate_skills:
+            hit = self._semantic(skill)
+            if hit is None:
+                continue
+            canonical, band, similarity = hit
+            target = accepted if band == "accept" else review
+            target[canonical] = max(similarity, target.get(canonical, 0.0))
+        return accepted, review
+
+    def _record_semantic(
+        self,
+        job_skill: str,
+        importance: str,
+        candidate_skills: Set[str],
+        cand_accept: Dict[str, float],
+        cand_review: Dict[str, float],
+        semantic_matches: List[SkillMatch],
+        needs_review: List[SkillMatch],
+    ) -> bool:
+        """Tier 3 for a job skill with no exact or alias match.
+
+        An accepted link is recorded as a semantic match and returns True, so the
+        caller skips the related-skill tier. A review-band link is recorded as a
+        needs-review suggestion (not scored) and returns False, so the caller
+        falls through to the related-skill tier as before.
+        """
+        if not self._semantic_active:
+            return False
+
+        # Where the job skill can land: itself, plus its semantic canonical if any.
+        targets: Dict[str, Tuple[float, str]] = {job_skill: (1.0, "accept")}
+        hit = self._semantic(job_skill)
+        if hit is not None:
+            canonical, band, similarity = hit
+            targets[canonical] = (similarity, band)
+
+        best_accept: Optional[float] = None
+        best_review: Optional[float] = None
+        for target, (job_sim, job_band) in targets.items():
+            links: List[Tuple[float, str]] = []
+            if target != job_skill and target in candidate_skills:
+                links.append((job_sim, job_band))
+            if target in cand_accept:
+                links.append((min(job_sim, cand_accept[target]), job_band))
+            if target in cand_review:
+                links.append((min(job_sim, cand_review[target]), "review"))
+            for sim, band in links:
+                if band == "accept":
+                    best_accept = sim if best_accept is None else max(best_accept, sim)
+                else:
+                    best_review = sim if best_review is None else max(best_review, sim)
+
+        if best_accept is not None:
+            semantic_matches.append(
+                SkillMatch(
+                    skill_name=job_skill,
+                    candidate_has=True,
+                    is_exact_match=False,
+                    is_related_match=False,
+                    importance=importance,
+                    score=best_accept * 100,
+                    similarity=round(best_accept, 3),
+                )
+            )
+            return True
+        if best_review is not None:
+            needs_review.append(
+                SkillMatch(
+                    skill_name=job_skill,
+                    candidate_has=False,
+                    is_exact_match=False,
+                    is_related_match=False,
+                    importance=importance,
+                    score=0.0,
+                    similarity=round(best_review, 3),
+                )
+            )
+        return False
+
     def _find_related_skill(
         self, required_skill: str, candidate_skills: Set[str]
     ) -> float:
@@ -442,6 +627,7 @@ class SkillMatcherService:
         related_matches: List[SkillMatch],
         missing_required: List[SkillMatch],
         missing_preferred: List[SkillMatch],
+        semantic_matches: Optional[List[SkillMatch]] = None,
     ) -> float:
         """Calculate overall skills match score (0-100)"""
         try:
@@ -449,6 +635,13 @@ class SkillMatcherService:
 
             # Add points for exact matches
             score += len(exact_matches) * self.weights.exact_match_weight * 5.0
+
+            # Semantic matches: an exact match's points scaled by similarity, so they
+            # rank below exact matches and (at similarity >= 0.6) above related ones
+            for match in semantic_matches or []:
+                score += (
+                    (match.similarity or 0.0) * self.weights.exact_match_weight * 5.0
+                )
 
             # Add points for related matches
             score += len(related_matches) * self.weights.related_match_weight * 3.0

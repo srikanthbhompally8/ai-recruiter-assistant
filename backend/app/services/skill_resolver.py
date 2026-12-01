@@ -34,6 +34,38 @@ def resolve_skill(skill: str, alias_map: Dict[str, str]) -> str:
 SemanticLookup = Callable[[str], Optional[Tuple[str, float]]]
 
 
+def semantic_hit(
+    skill: str,
+    alias_map: Dict[str, str],
+    lookup: Optional[SemanticLookup],
+    *,
+    enabled: bool,
+    accept: float,
+    review: float,
+) -> Optional[Tuple[str, str, float]]:
+    """Semantic tier (design section 3).
+
+    Returns (canonical_name, "accept" | "review", similarity), or None.
+
+    Never overrides an exact or alias match: if the skill is already an alias or a
+    canonical name, this returns None. Does nothing unless the feature flag is on.
+    """
+    if not enabled or lookup is None:
+        return None
+    key = normalize_text(skill)
+    if key in alias_map or key in alias_map.values():
+        return None
+    hit = lookup(key)
+    if hit is None:
+        return None
+    canonical, similarity = hit
+    if similarity >= accept:
+        return canonical, "accept", similarity
+    if similarity >= review:
+        return canonical, "review", similarity
+    return None
+
+
 def resolve_semantic(
     skill: str,
     alias_map: Dict[str, str],
@@ -43,25 +75,11 @@ def resolve_semantic(
     accept: float,
     review: float,
 ) -> Optional[Tuple[str, str]]:
-    """Semantic tier (design section 3). Returns (canonical_name, "accept" | "review") or None.
-
-    Never overrides an alias or exact match: if the alias tier already resolves
-    the skill, this returns None. Does nothing unless the feature flag is on.
-    """
-    if not enabled or lookup is None:
-        return None
-    key = normalize_text(skill)
-    if key in alias_map:
-        return None
-    hit = lookup(key)
-    if hit is None:
-        return None
-    canonical, similarity = hit
-    if similarity >= accept:
-        return canonical, "accept"
-    if similarity >= review:
-        return canonical, "review"
-    return None
+    """Like semantic_hit, without the similarity: (canonical_name, band) or None."""
+    hit = semantic_hit(
+        skill, alias_map, lookup, enabled=enabled, accept=accept, review=review
+    )
+    return None if hit is None else (hit[0], hit[1])
 
 
 def seed_aliases(db: Session) -> int:
