@@ -133,9 +133,10 @@ Thresholds are provisional. They were set on 2026-11-06 from 50 labelled pairs (
 ### 8.0 Review plan for the validated set
 
 - **Reviewer:** Srikanth Bhompally (owner). A second independent reviewer is recommended for disagreement checks.
-- **Target completion:** 2026-11-20 (date as provided by the owner; confirm if different).
-- **Scope:** about 200 new pairs, plus the 100 already labelled (batches 1 and 2), to reach about 300 in total.
-- **Independence:** the labels for the new pairs should not be copied from the implementer's proposals. Batch 1 labels were approved by the owner from the implementer's proposals and are not fully independent; batch 2 labels were filled by the implementer.
+- **Target completion:** the original 2026-11-20 target was missed because the new pairs had not been created. New date to be set when labelling starts.
+- **Scope:** 200 new pairs in `docs/SKILL_PAIRS_BATCH_3_FOR_REVIEW.md` (created 2026-11-30), plus the 100 already labelled (batches 1 and 2), for 300 in total.
+- **Independence:** batch 3 has no proposed labels and is in random order, so the reviewer labels blind. The implementer kept a record of which bucket (likely match, related, different) each pair was drawn from, outside the repository, for checking balance after labelling; the reviewer should not see it before labelling. Batch 1 labels were approved by the owner from the implementer's proposals and are not fully independent; batch 2 labels were filled by the implementer.
+- **Batch 3 mix (by construction, not labels):** about 70 abbreviation or synonym pairs, 70 close-but-distinct pairs, 30 look-alike pairs that are different skills (for example `gcp` / `good clinical practice`), and 30 clearly unrelated pairs from job-posting vocabulary. Batch 2's unrelated pairs were very easy (for example `cooking` / `python`); the look-alike pairs test precision more realistically.
 
 ### 8.1 Results of the 50-pair evaluation (2026-11-06)
 
